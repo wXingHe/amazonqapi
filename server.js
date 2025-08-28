@@ -177,7 +177,14 @@ async function callAmazonQ(prompt, context = []) {
                 clearTimeout(timeout);
                 if (code === 0 && output.trim()) {
                     console.log('Q CLI 响应成功');
-                    resolve(output.trim());
+                    // 清理 ANSI 转义字符
+                    const cleanOutput = output
+                        .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '') // 移除 ANSI 转义序列
+                        .replace(/[\u0000-\u001F\u007F-\u009F]/g, '') // 移除控制字符
+                        .replace(/^[>\s]*/, '') // 移除开头的 > 和空格
+                        .replace(/\n\s*\n/g, '\n') // 合并多个换行
+                        .trim();
+                    resolve(cleanOutput);
                 } else {
                     console.log('Q CLI 失败:', error);
                     // 如果 ask 命令不存在，尝试其他方式
@@ -284,8 +291,14 @@ app.post('/v1/models', (req, res) => {
     });
 });
 
-// OpenAI 兼容的聊天接口
-app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
+// Dify 使用的错误路径重定向
+app.post('/v1/api/chat', authenticateApiKey, async (req, res) => {
+    // 重定向到正确的聊天接口处理逻辑
+    return handleChatCompletion(req, res);
+});
+
+// 聊天完成处理函数
+async function handleChatCompletion(req, res) {
     try {
         const { model, messages, user, stream = false, functions, function_call } = req.body;
         
@@ -296,7 +309,6 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
         const userId = user || `anonymous-${uuidv4().substring(0, 8)}`;
         const session = getOrCreateSession(userId);
         
-        // 获取最后一条用户消息
         const userMessages = messages.filter(m => m.role === 'user');
         if (userMessages.length === 0) {
             return res.status(400).json({ error: '至少需要一条用户消息' });
@@ -304,13 +316,11 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
         
         const userMessage = userMessages[userMessages.length - 1].content;
         
-        // 检查是否需要函数调用
         const shouldCallFunction = functions && (function_call === 'auto' || needsFunctionCall(userMessage));
         
         if (shouldCallFunction) {
             const functionName = needsFunctionCall(userMessage);
             if (functionName && availableFunctions[functionName]) {
-                // 提取函数参数（简化版本）
                 let args = {};
                 if (functionName === 'get_weather') {
                     const cityMatch = userMessage.match(/([\u4e00-\u9fa5]+市?|[a-zA-Z\s]+)/);
@@ -322,7 +332,7 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
                 
                 const functionResult = await executeFunction(functionName, args);
                 
-                const response = {
+                return res.json({
                     id: `chatcmpl-${uuidv4()}`,
                     object: 'chat.completion',
                     created: Math.floor(Date.now() / 1000),
@@ -340,17 +350,13 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
                         finish_reason: 'function_call'
                     }],
                     function_result: functionResult
-                };
-                
-                return res.json(response);
+                });
             }
         }
         
-        // 更新会话上下文
         session.context.push(...messages.slice(-10));
         
         if (stream) {
-            // 流式响应
             res.setHeader('Content-Type', 'text/plain');
             res.setHeader('Cache-Control', 'no-cache');
             res.setHeader('Connection', 'keep-alive');
@@ -360,13 +366,10 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
             }
             res.end();
         } else {
-            // 非流式响应
             const answer = await callAmazonQ(userMessage, session.context);
-            
-            // 添加助手回复到上下文
             session.context.push({ role: 'assistant', content: answer });
             
-            const response = {
+            res.json({
                 id: `chatcmpl-${uuidv4()}`,
                 object: 'chat.completion',
                 created: Math.floor(Date.now() / 1000),
@@ -381,15 +384,18 @@ app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
                     completion_tokens: answer.split(' ').length,
                     total_tokens: userMessage.split(' ').length + answer.split(' ').length
                 }
-            };
-            
-            res.json(response);
+            });
         }
         
     } catch (error) {
         console.error('处理聊天请求时发生错误:', error);
         res.status(500).json({ error: `内部服务器错误: ${error.message}` });
     }
+}
+
+// OpenAI 兼容的聊天接口
+app.post('/v1/chat/completions', authenticateApiKey, async (req, res) => {
+    return handleChatCompletion(req, res);
 });
 
 // 会话管理接口
